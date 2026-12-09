@@ -1,0 +1,29 @@
+{
+  "name": "google-session-manager",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Manage per-account Chrome profiles and Google sessions, with optional automated sign-in",
+  "scripts": {
+    "list": "node src/cli.mjs list",
+    "login": "node src/cli.mjs login",
+    "login:all": "node src/cli.mjs login --all",
+    "login:auto": "node src/cli.mjs login --all --auto-only",
+    "creds:set": "node src/cli.mjs creds:set",
+    "creds:list": "node src/cli.mjs creds:list",
+    "creds:rm": "node src/cli.mjs creds:rm",
+    "open": "node src/cli.mjs open",
+    "open:all": "node src/cli.mjs open --all",
+    "check": "node src/cli.mjs check",
+    "check:all": "node src/cli.mjs check --all",
+    "review": "node src/cli.mjs review",
+    "review:all": "node src/cli.mjs review --all",
+    "add": "node src/cli.mjs add",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "patchright": "^1.64.3",
+    "playwright": "npm:rebrowser-playwright@^1.64.102",
+    "playwright-core": "npm:rebrowser-playwright-core@^1.64.102"
+  }
+}

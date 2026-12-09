@@ -1,0 +1,18 @@
+{
+  "accounts": [
+    {
+      "id": "account-1",
+      "label": "Account 1",
+      "email": "account1@example.com",
+      "profileDir": "profiles/account-1",
+      "storageStatePath": "sessions/account-1.storageState.json"
+    },
+    {
+      "id": "account-2",
+      "label": "Account 2",
+      "email": "account2@example.com",
+      "profileDir": "profiles/account-2",
+      "storageStatePath": "sessions/account-2.storageState.json"
+    }
+  ]
+}
