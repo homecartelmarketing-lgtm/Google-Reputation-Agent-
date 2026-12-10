@@ -14,13 +14,13 @@ export const DEFAULT_LISTING_URL =
   'https://www.google.com/maps/place/Home+Cartel/@14.633509,120.9988941,17z/data=!4m8!3m7!1s0x3397b66dd630372d:0xfab63658f8f6c5f5!8m2!3d14.633509!4d121.001469!9m1!1b1!16s%2Fg%2F11gfdr08_7?entry=ttu&g_ep=EgoyMDI2MTIwNi4wIKXMDSoASAFQAw%3D%3D';
 
 // Chrome refuses to reuse a user-data-dir that another instance has locked.
-const STALE_LOCK_FILES = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
+const STALE_LOCK_FILES = ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'lockfile'];
 
 function normalizeChannel(channel) {
   return !channel || channel === 'chromium' || channel === 'default' ? undefined : channel;
 }
 
-function clearStaleProfileLocks(profileDir) {
+export function clearStaleProfileLocks(profileDir) {
   const removed = [];
   for (const name of STALE_LOCK_FILES) {
     const lockPath = path.join(profileDir, name);
@@ -34,9 +34,21 @@ function clearStaleProfileLocks(profileDir) {
   return removed;
 }
 
-function describeLaunchFailure(err, profileDir, channel) {
+export function describeLaunchFailure(err, profileDir, channel, platform = process.platform) {
   const message = String(err?.message || err);
-  if (/ProcessSingleton|SingletonLock|already (in use|running)|cannot create|user data directory is already in use/i.test(message)) {
+  if (
+    /ProcessSingleton|SingletonLock|lockfile|already (in use|running)|cannot create|user data directory is already in use|Opening in existing browser session/i.test(
+      message
+    )
+  ) {
+    if (platform === 'win32') {
+      return new Error(
+        `Profile directory is locked: ${profileDir}\n` +
+          'Another Chrome instance is already using this profile. Close that Chrome window (or any earlier\n' +
+          'review/open/login run for the same account) and try again. If no window is visible, end lingering\n' +
+          'chrome.exe processes or remove any stale lockfile inside the profile directory.'
+      );
+    }
     return new Error(
       `Profile directory is locked: ${profileDir}\n` +
         'Another Chrome instance is already using this profile. Close that window (or any other run of this\n' +

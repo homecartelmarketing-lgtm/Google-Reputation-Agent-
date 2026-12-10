@@ -16,6 +16,8 @@ import {
   captureProfile,
   captureSession,
   checkSession,
+  clearStaleProfileLocks,
+  describeLaunchFailure,
   isGoogleAccountSignedInUrl,
   openProfile,
 } from '../src/session.mjs';
@@ -328,5 +330,31 @@ test('CLI help documents automated sign-in and the unattended entry points', () 
   assert.match(output, /--manual/);
   assert.match(output, /--auto-only/);
   assert.match(output, /npm run open -- --all/);
+  assert.match(output, /--context/);
   assert.doesNotMatch(output, /undefined/);
+});
+
+test('describeLaunchFailure tailors profile lock guidance to the current OS', () => {
+  const err = new Error('Failed to create ProcessSingleton for profile directory');
+  const winMsg = describeLaunchFailure(err, 'C:\\profiles\\demo', 'chrome', 'win32').message;
+  assert.match(winMsg, /Profile directory is locked:/);
+  assert.match(winMsg, /lockfile/i);
+  assert.doesNotMatch(winMsg, /SingletonLock/);
+
+  const linuxMsg = describeLaunchFailure(err, '/tmp/profiles/demo', 'chrome', 'linux').message;
+  assert.match(linuxMsg, /SingletonLock/);
+});
+
+test('clearStaleProfileLocks removes leftover lock files including Windows lockfile', () => {
+  const dir = makeTempDir();
+  try {
+    for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'lockfile']) {
+      fs.writeFileSync(path.join(dir, name), 'stale', 'utf8');
+    }
+    const removed = clearStaleProfileLocks(dir);
+    assert.deepEqual(removed.sort(), ['SingletonCookie', 'SingletonLock', 'SingletonSocket', 'lockfile']);
+    assert.equal(fs.existsSync(path.join(dir, 'lockfile')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
