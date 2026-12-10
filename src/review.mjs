@@ -207,30 +207,30 @@ async function widgetFrames(page) {
  */
 export async function detectPostingBlocked(page) {
   for (const frame of await widgetFrames(page)) {
-    let html = '';
+    let visibleText = '';
     try {
-      html = await frame.content();
+      visibleText = await frame.evaluate(() => document.body?.innerText || '');
     } catch {
-      continue;
+      try {
+        // Fallback when frame evaluation fails: strip script/style tags so embedded
+        // AF_initDataCallback string catalogs do not trigger false positives.
+        const html = await frame.content();
+        visibleText = html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+      } catch {
+        continue;
+      }
     }
-    const match = html.match(POSTING_BLOCKED_PATTERN);
+    const match = visibleText.match(POSTING_BLOCKED_PATTERN);
     if (!match) continue;
 
-    let message = 'Posting is currently turned off for this place.';
-    try {
-      const innerText = await frame.evaluate(() => document.body?.innerText || '');
-      const line = innerText
-        .split('\n')
-        .map((l) => l.trim())
-        .find((l) => POSTING_BLOCKED_PATTERN.test(l));
-      if (line) message = line;
-    } catch {
-      // Cross-origin frame we cannot read the rendered text from; the HTML match stands.
-    }
-    if (/do not permit contributions/i.test(html)) {
-      message = 'Our policies do not permit contributions to this type of place. Posting is currently turned off.';
-    }
-    return { blocked: true, message };
+    const line = visibleText
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => POSTING_BLOCKED_PATTERN.test(l));
+    return {
+      blocked: true,
+      message: line || 'Posting is currently turned off for this place.',
+    };
   }
   return { blocked: false, message: '' };
 }
@@ -249,6 +249,49 @@ function normalizeRating(rating) {
   return value;
 }
 
+const TOOLTIP_DIALOG_SELECTOR =
+  '[role="dialog"][data-mdc-tooltip-persistent="true"], [role="dialog"][aria-label="Posting publicly across Google"]';
+const TOOLTIP_TOGGLE_SELECTOR =
+  'button[data-tooltip-is-persistent="true"][aria-expanded="true"], button[aria-label="Learn more about writing reviews on Google"][aria-expanded="true"]';
+
+/**
+ * Google Maps often auto-opens a persistent "How your posts appear" tooltip over the star
+ * row and textarea when the widget renders. Dismiss it so clicks land on the composer.
+ */
+export async function dismissReviewTooltip(page) {
+  for (const frame of searchRoots(page)) {
+    const tooltip = frame.locator(TOOLTIP_DIALOG_SELECTOR).first();
+    try {
+      if ((await tooltip.count()) === 0 || !(await tooltip.isVisible())) continue;
+      const toggle = frame.locator(TOOLTIP_TOGGLE_SELECTOR).first();
+      if ((await toggle.count()) > 0 && (await toggle.isVisible())) {
+        await toggle.click({ timeout: 2000 }).catch(() => {});
+      }
+      if (await tooltip.isVisible().catch(() => false)) {
+        await frame.locator('.Af21Ie, body').first().click({ position: { x: 8, y: 8 }, timeout: 2000 }).catch(() => {});
+      }
+      await tooltip.waitFor({ state: 'hidden', timeout: 2000 }).catch(() => {});
+      if (!(await tooltip.isVisible().catch(() => false))) return true;
+    } catch {
+      // Frame detached or tooltip closed on its own; continue.
+    }
+  }
+  return false;
+}
+
+async function clickWithTooltipDismiss(page, locator, timeoutMs) {
+  await dismissReviewTooltip(page);
+  try {
+    await locator.click({ timeout: timeoutMs });
+  } catch (err) {
+    if (/intercepts pointer events/i.test(String(err?.message)) && (await dismissReviewTooltip(page))) {
+      await locator.click({ timeout: timeoutMs });
+      return;
+    }
+    throw err;
+  }
+}
+
 /** Click the Nth star. Returns what Google acknowledged, so the caller need not trust the click. */
 export async function setStarRating(page, rating, { timeoutMs = 20000, onProgress } = {}) {
   const value = normalizeRating(rating);
@@ -259,7 +302,7 @@ export async function setStarRating(page, rating, { timeoutMs = 20000, onProgres
       description,
     });
     onProgress?.(`Clicking ${STAR_LABELS[value]} (${selector})`);
-    await locator.click({ timeout: timeoutMs });
+    await clickWithTooltipDismiss(page, locator, timeoutMs);
     const ariaChecked = await locator.getAttribute('aria-checked').catch(() => null);
     return { rating: value, ariaChecked };
   } catch (err) {
@@ -278,7 +321,7 @@ export async function fillReviewText(page, text, { timeoutMs = 20000, onProgress
       description: 'the review text box in the review dialog',
     });
     onProgress?.(`Typing the review (${body.length} characters)`);
-    await locator.click({ timeout: timeoutMs });
+    await clickWithTooltipDismiss(page, locator, timeoutMs);
     await locator.fill(body);
     return locator;
   } catch (err) {
@@ -300,7 +343,7 @@ export async function clickDetailChips(page, labels, { timeoutMs = 4000, onProgr
         timeoutMs,
         description: `the "${label}" detail chip`,
       });
-      await locator.click({ timeout: timeoutMs });
+      await clickWithTooltipDismiss(page, locator, timeoutMs);
       onProgress?.(`Clicked detail chip "${label}"`);
       clicked.push(label);
     } catch {
@@ -316,6 +359,18 @@ async function explainMissing(page, message) {
     return `${message}\n  Google has posting turned off for this place: ${blocked.message}`;
   }
   return message;
+}
+
+export function resolveReviewSubmit({
+  post = false,
+  noPost = false,
+  generate = false,
+  rating,
+  text = '',
+} = {}) {
+  if (noPost) return false;
+  if (post) return true;
+  return Boolean(generate || (rating !== undefined && String(text ?? '').trim()));
 }
 
 /**
@@ -353,12 +408,18 @@ export async function submitReview(page, { timeoutMs = 30000, onProgress } = {})
     );
   }
 
-  onProgress?.('Clicking Post');
-  await locator.click({ timeout: timeoutMs });
+  // Maps keeps unrelated hidden [role="dialog"] nodes earlier in the DOM, so target the
+  // visible modal dialog rather than .first() over all dialogs.
+  const activeDialog = page
+    .locator('[role="dialog"][aria-modal="true"]:visible, [role="dialog"]:has(iframe):visible, [role="dialog"]:visible')
+    .first();
+  const hasActiveDialog = (await activeDialog.count().catch(() => 0)) > 0;
 
-  const closed = await page
-    .locator(DIALOG_SELECTOR)
-    .first()
+  onProgress?.('Clicking Post');
+  await clickWithTooltipDismiss(page, locator, timeoutMs);
+
+  const waitTarget = hasActiveDialog ? activeDialog : locator;
+  const closed = await waitTarget
     .waitFor({ state: 'hidden', timeout: timeoutMs })
     .then(() => true)
     .catch(() => false);
@@ -420,6 +481,7 @@ async function openReviewDialog(account, options = {}) {
 
     if (opened) {
       onProgress?.('Review composer is open.');
+      await dismissReviewTooltip(page);
       const blocked = await detectPostingBlocked(page);
       if (blocked.blocked) {
         onProgress?.(`Google says: ${blocked.message}`);

@@ -13,6 +13,7 @@ import {
   fillReviewText,
   mapsSignedIn,
   openReviewComposer,
+  resolveReviewSubmit,
   runReview,
   setStarRating,
   submitReview,
@@ -151,11 +152,45 @@ const BLOCKED_WIDGET_HTML = `<!doctype html>
 <html><head><title>Write a review</title></head>
 <body>
   ${COMPOSER_MARKUP}
-  <div>Posting is currently turned off</div>
+  <div>Our policies do not permit contributions to this type of place. Posting is currently turned off.</div>
   <script>
     document.getElementById('composer').hidden = false;
+  </script>
+</body></html>`;
+
+/** Real Google Maps widgets embed the blocked message strings inside AF_initDataCallback scripts even when enabled. */
+const SCRIPT_CATALOG_WIDGET_HTML = `<!doctype html>
+<html><head><title>Write a review</title></head>
+<body>
+  ${COMPOSER_MARKUP}
+  <script>
+    document.getElementById('composer').hidden = false;
+    ${COMPOSER_SCRIPT}
     window['AF_initDataCallback']({ key: 'ds:1', data: ["Share details of your own experience at this place",
       [[[1,["Our policies do not permit contributions to this type of place.","Posting is currently turned off"]]]]] });
+  </script>
+</body></html>`;
+
+/** Real Google Maps widgets sometimes auto-open a persistent info tooltip over the stars/textarea. */
+const TOOLTIP_OVERLAY_WIDGET_HTML = `<!doctype html>
+<html><head><title>Write a review</title></head>
+<body>
+  <button type="button" data-tooltip-is-persistent="true" aria-expanded="true" id="info-btn">Info</button>
+  ${COMPOSER_MARKUP}
+  <div id="ucc-0" role="dialog" aria-label="Posting publicly across Google" data-mdc-tooltip-persistent="true"
+       style="position:fixed;top:44px;left:0;right:0;bottom:0;z-index:2101;background:rgba(255,255,255,0.95);">
+    <p class="MIaus">Posts may appear on and be used across Google services.</p>
+  </div>
+  <script>
+    document.getElementById('composer').hidden = false;
+    ${COMPOSER_SCRIPT}
+    const btn = document.getElementById('info-btn');
+    const tip = document.getElementById('ucc-0');
+    btn.addEventListener('click', () => {
+      const open = btn.getAttribute('aria-expanded') === 'true';
+      btn.setAttribute('aria-expanded', String(!open));
+      tip.style.display = open ? 'none' : 'block';
+    });
   </script>
 </body></html>`;
 
@@ -495,6 +530,67 @@ test('openReviewComposer reports the posting block instead of claiming success',
   }
 });
 
+test('detectPostingBlocked ignores policy strings embedded in widget scripts when posting is enabled', async () => {
+  const dir = makeTempDir();
+  const { server, baseUrl } = await listenRoutes({
+    '/listing': IFRAME_LISTING_HTML,
+    [WIDGET_PATH.split('?')[0]]: SCRIPT_CATALOG_WIDGET_HTML,
+  });
+
+  try {
+    const accountsPath = path.join(dir, 'accounts.json');
+    const account = addAccount({ accountsPath, id: 'script-catalog-test', email: 'sc@example.com' });
+
+    const result = await runReview(account, {
+      url: `${baseUrl}/listing`,
+      channel: CHANNEL,
+      headless: true,
+      rating: 5,
+      text: 'Warm showroom lighting and helpful staff.',
+      submit: false,
+      onProgress: () => {},
+    });
+
+    assert.equal(result.postingBlocked, false);
+    assert.equal(result.rating, 5);
+    assert.equal(result.filled, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runReview dismisses a persistent Google tooltip dialog that overlays the star row', async () => {
+  const dir = makeTempDir();
+  const { server, baseUrl } = await listenRoutes({
+    '/listing': IFRAME_LISTING_HTML,
+    [WIDGET_PATH.split('?')[0]]: TOOLTIP_OVERLAY_WIDGET_HTML,
+  });
+
+  try {
+    const accountsPath = path.join(dir, 'accounts.json');
+    const account = addAccount({ accountsPath, id: 'tooltip-test', email: 'tt@example.com' });
+
+    const result = await runReview(account, {
+      url: `${baseUrl}/listing`,
+      channel: CHANNEL,
+      headless: true,
+      clickTimeoutMs: 3000,
+      rating: 5,
+      text: 'Helpful showroom staff and crisp pendant lighting.',
+      submit: false,
+      onProgress: () => {},
+    });
+
+    assert.equal(result.rating, 5);
+    assert.equal(result.filled, true);
+    assert.equal(result.posted, false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('detectPostingBlocked stays quiet on a place that accepts reviews', async () => {
   const { server, baseUrl } = await listenRoutes(LISTING_ROUTE);
   const browser = await chromium.launch({ headless: true, ...(CHANNEL ? { channel: CHANNEL } : {}) });
@@ -543,5 +639,46 @@ test('runReview refuses to submit without a rating or without a comment', async 
     await assert.rejects(() => runReview(account, { submit: true, text: 'Nice work' }), /1 to 5/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveReviewSubmit submits automatically for --generate or rating+text unless --no-post is set', () => {
+  assert.equal(resolveReviewSubmit({ generate: true, rating: 5 }), true);
+  assert.equal(resolveReviewSubmit({ rating: 5, text: 'Great showroom.' }), true);
+  assert.equal(resolveReviewSubmit({ generate: true, rating: 5, noPost: true }), false);
+  assert.equal(resolveReviewSubmit({ rating: 5, text: 'Great showroom.', noPost: true }), false);
+  assert.equal(resolveReviewSubmit({ post: true, rating: 5 }), true);
+  assert.equal(resolveReviewSubmit({ rating: 5 }), false);
+  assert.equal(resolveReviewSubmit({}), false);
+});
+
+test('submitReview waits for the visible modal dialog rather than an earlier hidden dialog', async () => {
+  const html = `<!doctype html>
+  <html><body>
+    <div role="dialog" style="display: none;">Hidden disclosure</div>
+    <div id="composer" role="dialog" aria-modal="true">
+      <div role="radio" aria-label="Five stars" aria-checked="true">5</div>
+      <textarea aria-label="Enter review">Great chandelier</textarea>
+      <button id="post-btn" type="button">Post</button>
+    </div>
+    <script>
+      // Keep the visible modal open after Post is clicked so an accurate check sees posted=false.
+      document.getElementById('post-btn').addEventListener('click', () => {
+        window.__postClicked = true;
+      });
+    </script>
+  </body></html>`;
+
+  const { server, baseUrl } = await listenRoutes({ '/modal': html });
+  const browser = await chromium.launch({ headless: true, ...(CHANNEL ? { channel: CHANNEL } : {}) });
+  try {
+    const page = await browser.newPage();
+    await page.goto(`${baseUrl}/modal`, { waitUntil: 'domcontentloaded' });
+    const result = await submitReview(page, { timeoutMs: 800 });
+    assert.equal(await page.evaluate(() => window.__postClicked), true);
+    assert.equal(result.posted, false);
+  } finally {
+    await browser.close();
+    await new Promise((resolve) => server.close(resolve));
   }
 });
