@@ -15,7 +15,14 @@ import {
   setCredentials,
 } from './credentials.mjs';
 import { AUTO_LOGIN_OUTCOME, attemptAutoLogin } from './auto-login.mjs';
-import { openReviewComposer, runReview } from './review.mjs';
+import { openReviewComposer, resolveReviewSubmit, runReview } from './review.mjs';
+import { draftOwnerReply, draftReviewComment, listModels, resolveLlmConfig } from './llm.mjs';
+import {
+  DEFAULT_BUSINESS_NAME,
+  draftRepliesForReviews,
+  fetchListingReviews,
+  writeDraftsFile,
+} from './reply.mjs';
 import { promptHidden, promptLine, readStdin } from './prompt.mjs';
 import {
   captureProfile,
@@ -49,6 +56,9 @@ function printHelp() {
       '  npm run review -- <accountId> [--url <mapsUrl>] [--rating <1-5>] [--text "..."]',
       '  npm run review -- <accountId> --post [--rating <1-5>] --text-file <path>',
       '  npm run review -- --all [--url <mapsUrl>] [--headless]',
+      '  npm run reply -- --text "<review>" [--rating <1-5>] [--reviewer "<name>"] [--business "<name>"]',
+      '  npm run reply -- <accountId> [--url <mapsUrl>] [--limit 5] [--unanswered] [--out drafts.md]',
+      '  npm run llm:models',
       '  npm run add -- --id <id> --email <email> [--label <label>] [--profile <dir>]',
       '',
       'login modes:',
@@ -74,8 +84,10 @@ function printHelp() {
       '  review opens the listing in the account\'s signed-in profile, clicks "Write a',
       '  review", then fills the composer: --rating picks the star, --details clicks the',
       '  "Share details" chips you name, and --text / --text-file / --text-stdin supplies',
-      '  the comment. Without --post it stops before Post, so you can read it over first;',
-      '  --post submits it, which is public and cannot be taken back.',
+      '  the comment. With --generate or --rating + comment it clicks Post automatically',
+      '  unless --no-post is passed; a posted review is public and cannot be taken back.',
+      '  --generate asks the configured LLM (see .env) to write the comment instead of',
+      '  passing it by hand.',
       '',
       '  The comment has to be the reviewer\'s own words — it is not generated here.',
       '  Google\'s review policy and the FTC rule on fake reviews (16 CFR 465) both turn on',
@@ -87,8 +99,25 @@ function printHelp() {
       '  --text-file <path>  Read the review text from a file (UTF-8)',
       '  --text-stdin        Read the review text from stdin',
       '  --details "A,B"     Detail chips to click, comma separated',
-      '  --post              Submit the review (default: fill only)',
+      '  --post              Submit the review (automatic with --generate or rating + text)',
+      '  --no-post           Fill the composer only and stop before clicking Post',
+      '  --generate          Generate the review comment with the configured LLM',
+      '  --context "<desc>"  Business description/type for LLM prompts (or LLM_BUSINESS_CONTEXT)',
       '  --dump              Save the live page HTML to review-dumps/ for selector debugging',
+      '',
+      'Owner reply drafting (LLM):',
+      '  reply drafts business-owner replies to existing customer reviews for your approval.',
+      '  Pass --text / --text-file / --text-stdin for a single pasted review, or pass an',
+      '  <accountId> to read recent reviews directly off the Google Maps listing.',
+      '  Configure LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL in .env (see .env.example).',
+      '  --business "<name>" Business name (default: listing title or Home Cartel)',
+      '  --reviewer "<name>" Customer name (single-review mode)',
+      '  --tone "<style>"    Reply tone (default: "warm and professional")',
+      '  --instructions ".." Extra guidance for the reply drafter',
+      '  --model "<id>"      Override LLM_MODEL for this run',
+      '  --limit <n>         Max reviews to fetch from listing (default: 5)',
+      '  --unanswered        Skip reviews that already have an owner reply',
+      '  --out <path>        Save drafts to a .md or .json file for review/approval',
       '',
       'Other modes:',
       '  --state     Legacy Playwright storageState cookie snapshots instead of profiles.',
@@ -135,7 +164,18 @@ function parseCli(argv) {
       'text-stdin': { type: 'boolean', default: false },
       details: { type: 'string' },
       post: { type: 'boolean', default: false },
+      'no-post': { type: 'boolean', default: false },
+      generate: { type: 'boolean', default: false },
       dump: { type: 'boolean', default: false },
+      business: { type: 'string' },
+      context: { type: 'string' },
+      reviewer: { type: 'string' },
+      tone: { type: 'string' },
+      instructions: { type: 'string' },
+      model: { type: 'string' },
+      limit: { type: 'string' },
+      unanswered: { type: 'boolean', default: false },
+      out: { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
@@ -526,9 +566,8 @@ async function cmdReview(target, values) {
   const channel = values.channel || DEFAULT_CHANNEL;
   const selected = selectAccounts(accounts, target, values.all);
   const headless = !values.headed || values.headless;
-  const submit = values.post;
   const details = parseDetails(values.details);
-  const text = await resolveReviewText(values);
+  let text = await resolveReviewText(values);
 
   let rating;
   if (values.rating !== undefined) {
@@ -537,6 +576,32 @@ async function cmdReview(target, values) {
       throw new Error(`--rating must be a whole number from 1 to 5 (got "${values.rating}").`);
     }
   }
+
+  // --generate: ask the configured LLM to write the comment, then submit like any other.
+  if (values.generate) {
+    if (rating === undefined) rating = 5;
+    const businessName = values.business || DEFAULT_BUSINESS_NAME;
+    console.log(`Generating review comment with the LLM for ${businessName} (${rating} star(s))...`);
+    const generated = await draftReviewComment({
+      businessName,
+      businessContext: values.context,
+      rating,
+      tone: values.tone,
+      instructions: values.instructions,
+      model: values.model,
+    });
+    text = generated.comment;
+    console.log(`Model: ${generated.model}`);
+    console.log(`Generated comment: ${text}`);
+  }
+
+  const submit = resolveReviewSubmit({
+    post: values.post,
+    noPost: values['no-post'],
+    generate: values.generate,
+    rating,
+    text,
+  });
 
   if (submit) {
     if (!text) {
@@ -551,7 +616,7 @@ async function cmdReview(target, values) {
     }
   }
 
-  const keepOpen = values['keep-open'] || !headless;
+  const keepOpen = values['keep-open'] || (!headless && selected.length === 1);
 
   let failures = 0;
   for (const acc of selected) {
@@ -632,10 +697,159 @@ async function cmdReview(target, values) {
 
     console.log(`[FILLED, NOT POSTED] ${acc.id} (${acc.email || '-'}) — ${parts.join(' | ')}`);
     console.log(`  Review: ${text.slice(0, 120)}${text.length > 120 ? '…' : ''}`);
-    console.log('  Read it in the window, then re-run with --post to submit.');
+    console.log(
+      keepOpen
+        ? '  Read it in the window, close that Chrome window, then re-run with --post to submit.'
+        : '  Re-run with --post to submit.'
+    );
   }
 
   if (failures > 0) process.exitCode = 1;
+}
+
+async function cmdLlmModels(values) {
+  const config = resolveLlmConfig({ model: values.model });
+  const models = await listModels({ model: values.model });
+  console.log(`Provider: ${config.baseUrl}`);
+  console.log(`Default model: ${config.model}`);
+  if (models.length === 0) {
+    console.log('No models returned by provider.');
+    return;
+  }
+  console.log('Available models:');
+  for (const m of models) {
+    const label = m.name && m.name !== m.id ? `${m.id} (${m.name})` : m.id;
+    const avail = m.access?.available === false ? ' [locked]' : '';
+    console.log(`  - ${label}${avail}`);
+  }
+}
+
+async function cmdReply(target, values) {
+  const text = await resolveReviewText(values);
+
+  let rating = null;
+  if (values.rating !== undefined) {
+    rating = Number(values.rating);
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      throw new Error(`--rating must be a whole number from 1 to 5 (got "${values.rating}").`);
+    }
+  }
+
+  const tone = values.tone || 'warm and professional';
+  const instructions = values.instructions || '';
+
+  // Single pasted review mode (no browser needed)
+  if (!target && (text || rating !== null)) {
+    const businessName = values.business || DEFAULT_BUSINESS_NAME;
+    const drafted = await draftOwnerReply({
+      businessName,
+      businessContext: values.context,
+      reviewerName: values.reviewer || '',
+      rating,
+      reviewText: text,
+      tone,
+      instructions,
+      model: values.model,
+    });
+    const results = [
+      {
+        review: {
+          reviewId: '',
+          reviewer: values.reviewer || 'Customer',
+          rating,
+          relativeDate: '',
+          text,
+          ownerReply: '',
+          hasOwnerReply: false,
+        },
+        draft: drafted.draft,
+        model: drafted.model,
+        usage: drafted.usage,
+      },
+    ];
+
+    console.log(`Business: ${businessName}`);
+    console.log(`Model:    ${drafted.model}`);
+    console.log('');
+    console.log('Draft owner reply (review before posting):');
+    console.log(drafted.draft);
+
+    if (values.out) {
+      const saved = writeDraftsFile(values.out, results, { businessName, listingUrl: values.url || '' });
+      console.log(`\nSaved draft -> ${saved}`);
+    }
+    return;
+  }
+
+  if (!target) {
+    throw new Error(
+      'Pass either --text "<customer review>" (single-review mode) or an <accountId> to fetch reviews from the listing.'
+    );
+  }
+
+  let limit = 5;
+  if (values.limit !== undefined) {
+    limit = Number(values.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      throw new Error(`--limit must be a whole number from 1 to 50 (got "${values.limit}").`);
+    }
+  }
+
+  const { accounts } = loadAccounts(values.accounts);
+  const [acc] = selectAccounts(accounts, target, false);
+  const profileInfo = inspectProfile(acc.resolvedProfileDir);
+  if (!profileInfo.exists || !profileInfo.initialized) {
+    throw new Error(`Profile for "${acc.id}" is missing — run "npm run login -- ${acc.id}" first.`);
+  }
+
+  const channel = values.channel || DEFAULT_CHANNEL;
+  const headless = !values.headed || values.headless;
+  const fetched = await fetchListingReviews(acc, {
+    url: values.url,
+    channel,
+    headless,
+    limit,
+    onProgress: (step) => console.log(`  - ${step}`),
+  });
+
+  const businessName = values.business || fetched.businessName || DEFAULT_BUSINESS_NAME;
+  if (fetched.reviews.length === 0) {
+    console.log(`No customer reviews found on ${fetched.listingUrl}`);
+    return;
+  }
+
+  console.log(`Found ${fetched.reviews.length} review(s) for ${businessName}.`);
+  const results = await draftRepliesForReviews(fetched.reviews, {
+    businessName,
+    businessContext: values.context,
+    unansweredOnly: values.unanswered,
+    tone,
+    instructions,
+    model: values.model,
+    onProgress: (step) => console.log(`  - ${step}`),
+  });
+
+  if (results.length === 0) {
+    console.log('All fetched reviews already have an owner reply.');
+    return;
+  }
+
+  console.log('');
+  results.forEach((item, index) => {
+    const stars = item.review.rating !== null ? `${item.review.rating}/5` : 'unrated';
+    console.log(`--- ${index + 1}. ${item.review.reviewer} (${stars}${item.review.relativeDate ? `, ${item.review.relativeDate}` : ''}) ---`);
+    console.log(`Review: ${item.review.text || '(rating only)'}`);
+    console.log(`Draft:  ${item.draft}`);
+    console.log('');
+  });
+
+  if (values.out) {
+    const saved = writeDraftsFile(values.out, results, {
+      businessName,
+      listingUrl: fetched.listingUrl,
+    });
+    console.log(`Saved ${results.length} draft(s) -> ${saved}`);
+  }
 }
 
 async function cmdAdd(values) {
@@ -680,6 +894,12 @@ async function main() {
       break;
     case 'review':
       await cmdReview(target, values);
+      break;
+    case 'reply':
+      await cmdReply(target, values);
+      break;
+    case 'llm:models':
+      await cmdLlmModels(values);
       break;
     case 'add':
       await cmdAdd(values);

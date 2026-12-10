@@ -220,6 +220,37 @@ page, an iframed composer, and Google's contributions-turned-off state.
 `details not offered: …`, not treated as a failure. `--dump` writes the live page and widget
 iframes to `review-dumps/` for fixing selectors against real markup.
 
+### 5. Draft business-owner replies to existing reviews
+
+Configure your OpenAI-compatible LLM provider in `.env` (gitignored; see `.env.example`):
+
+```dotenv
+LLM_BASE_URL=https://api.abliteration.ai/v1
+LLM_API_KEY=ak_...
+LLM_MODEL=abliterated-model-large-flash
+```
+
+Verify the API key and see available models:
+
+```bash
+npm run llm:models
+```
+
+Draft an owner reply for a single pasted customer review (no browser needed):
+
+```bash
+npm run reply -- --text "Great lamps and fast delivery!" --rating 5 --reviewer "Maria" --business "Home Cartel"
+```
+
+Or read recent reviews directly from the Google Maps listing and save drafts for approval:
+
+```bash
+npm run reply -- flammaramaria --limit 5 --unanswered --out reply-drafts.md
+```
+
+Drafts are printed or written to disk for human review before posting from your Google Business
+Profile.
+
 ### Adding an account
 
 ```bash

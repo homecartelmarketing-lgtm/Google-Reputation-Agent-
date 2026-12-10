@@ -18,6 +18,9 @@
     "check:all": "node src/cli.mjs check --all",
     "review": "node src/cli.mjs review",
     "review:all": "node src/cli.mjs review --all",
+    "review:generate": "node src/cli.mjs review --generate",
+    "reply": "node src/cli.mjs reply",
+    "llm:models": "node src/cli.mjs llm:models",
     "add": "node src/cli.mjs add",
     "test": "node --test tests/*.test.mjs"
   },
